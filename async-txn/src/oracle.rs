@@ -1,8 +1,7 @@
 use core::ops::AddAssign;
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::VecDeque};
 
 use futures::lock::{Mutex, MutexGuard};
-use smallvec_wrapper::TinyVec;
 use txn_core::future::AsyncCm;
 
 use wmark::{AsyncCloser, AsyncSpawner, AsyncWaterMark};
@@ -15,7 +14,7 @@ pub(super) struct OracleInner<C> {
 
   /// Contains all committed writes (contains fingerprints
   /// of keys written and their latest commit counter).
-  pub(super) committed_txns: TinyVec<CommittedTxn<C>>,
+  pub(super) committed_txns: VecDeque<CommittedTxn<C>>,
 }
 
 pub(super) enum CreateCommitTimestampResult<C> {
@@ -59,20 +58,20 @@ where
 
     let conflict_manager = conflict_manager.take().unwrap();
 
-    for committed_txn in inner.committed_txns.iter() {
-      // If the committed_txn.ts is less than txn.read_ts that implies that the
-      // committed_txn finished before the current transaction started.
-      // We don't need to check for conflict in that case.
-      // This change assumes linearizability. Lack of linearizability could
-      // cause the read ts of a new txn to be lower than the commit ts of
-      // a txn before it (@mrjn).
-      if committed_txn.ts <= read_ts {
-        continue;
-      }
-
-      if let Some(old_conflict_manager) = &committed_txn.conflict_manager {
-        if conflict_manager.has_conflict(old_conflict_manager).await {
-          return CreateCommitTimestampResult::Conflict(Some(conflict_manager));
+    if let Some(last) = inner.committed_txns.back() {
+      // committed_txns is appended in strictly ascending ts order.
+      // If the newest committed_txn.ts is <= read_ts, all committed txns
+      // finished before the current transaction started and cannot conflict.
+      if last.ts > read_ts {
+        let start = inner
+          .committed_txns
+          .partition_point(|txn| txn.ts <= read_ts);
+        for committed_txn in inner.committed_txns.range(start..) {
+          if let Some(old_conflict_manager) = &committed_txn.conflict_manager {
+            if conflict_manager.has_conflict(old_conflict_manager).await {
+              return CreateCommitTimestampResult::Conflict(Some(conflict_manager));
+            }
+          }
         }
       }
     }
@@ -96,7 +95,7 @@ where
 
     // We should ensure that txns are not added to o.committedTxns slice when
     // conflict detection is disabled otherwise this slice would keep growing.
-    inner.committed_txns.push(CommittedTxn {
+    inner.committed_txns.push_back(CommittedTxn {
       ts,
       conflict_manager: Some(conflict_manager),
     });
@@ -128,7 +127,13 @@ where
 
     inner.last_cleanup_ts = max_read_ts;
 
-    inner.committed_txns.retain(|txn| txn.ts > max_read_ts);
+    while let Some(front) = inner.committed_txns.front() {
+      if front.ts <= max_read_ts {
+        inner.committed_txns.pop_front();
+      } else {
+        break;
+      }
+    }
   }
 }
 
@@ -148,7 +153,7 @@ where
       inner: Mutex::new(OracleInner {
         next_txn_ts,
         last_cleanup_ts: 0,
-        committed_txns: TinyVec::new(),
+        committed_txns: VecDeque::new(),
       }),
       read_mark: AsyncWaterMark::new(read_mark_name),
       txn_mark: AsyncWaterMark::new(txn_mark_name),
@@ -231,4 +236,93 @@ pub(super) struct CommittedTxn<C> {
   ts: u64,
   /// Keeps track of the entries written at timestamp ts.
   conflict_manager: Option<C>,
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::hash_map::RandomState;
+
+  use txn_core::sync::{Cm, HashCm, HashCmOptions};
+  use wmark::AsyncStdSpawner;
+
+  use super::*;
+
+  fn make_cm(hasher: &RandomState, reads: &[u64], writes: &[u64]) -> HashCm<u64> {
+    let mut cm = <HashCm<u64> as Cm>::new(HashCmOptions::new(hasher.clone())).unwrap();
+    for k in reads {
+      Cm::mark_read(&mut cm, k);
+    }
+    for k in writes {
+      Cm::mark_conflict(&mut cm, k);
+    }
+    cm
+  }
+
+  #[async_std::test]
+  async fn async_oracle_partition_point_and_prefix_cleanup() {
+    let hasher = RandomState::new();
+    let orc = Oracle::<HashCm<u64>, AsyncStdSpawner>::new(
+      "test.async.read".into(),
+      "test.async.txn".into(),
+      0,
+    );
+    orc.read_mark.done(0).unwrap();
+    orc.txn_mark.done(0).unwrap();
+    orc.increment_next_ts().await;
+
+    let held_read_ts = orc.read_ts().await;
+    assert_eq!(held_read_ts, 0);
+
+    for i in 1..=16u64 {
+      let rts = orc.read_ts().await;
+      let mut done_read = false;
+      let cm = make_cm(&hasher, &[i + 1000], &[i]);
+      match orc.new_commit_ts(&mut done_read, rts, Some(cm)).await {
+        CreateCommitTimestampResult::Timestamp(ts) => {
+          assert_eq!(ts, i);
+          orc.done_commit(ts);
+        }
+        CreateCommitTimestampResult::Conflict(_) => panic!("unexpected conflict at {i}"),
+      }
+    }
+    assert_eq!(orc.inner.lock().await.committed_txns.len(), 16);
+
+    // ts == read_ts must not conflict
+    {
+      let mut done_read = true;
+      let cm = make_cm(&hasher, &[8], &[99]);
+      match orc.new_commit_ts(&mut done_read, 8, Some(cm)).await {
+        CreateCommitTimestampResult::Timestamp(ts) => {
+          assert_eq!(ts, 17);
+          orc.done_commit(ts);
+        }
+        CreateCommitTimestampResult::Conflict(_) => panic!("ts <= read_ts must not conflict"),
+      }
+    }
+
+    // ts == read_ts + 1 must conflict
+    {
+      let mut done_read = true;
+      let cm = make_cm(&hasher, &[9], &[100]);
+      assert!(matches!(
+        orc.new_commit_ts(&mut done_read, 8, Some(cm)).await,
+        CreateCommitTimestampResult::Conflict(Some(_))
+      ));
+    }
+
+    orc.done_read(held_read_ts);
+    // Wait for AsyncWaterMark background task to advance read_mark past all prior reads (0..=15)
+    orc.read_mark.wait_for_mark(15).await.unwrap();
+    let rts = orc.read_ts().await;
+    let mut done_read = false;
+    let cm = make_cm(&hasher, &[], &[200]);
+    match orc.new_commit_ts(&mut done_read, rts, Some(cm)).await {
+      CreateCommitTimestampResult::Timestamp(ts) => {
+        assert_eq!(ts, 18);
+        orc.done_commit(ts);
+      }
+      CreateCommitTimestampResult::Conflict(_) => panic!("unexpected conflict on cleanup commit"),
+    }
+    assert_eq!(orc.inner.lock().await.committed_txns.len(), 3);
+  }
 }
