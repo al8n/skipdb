@@ -1,11 +1,11 @@
 use crossbeam_channel::{bounded, select, Receiver, Sender};
 use crossbeam_utils::CachePadded;
+use parking_lot::Mutex;
 use smallvec_wrapper::MediumVec;
 use std::{
   borrow::Cow,
-  cell::RefCell,
   cmp::Reverse,
-  collections::{BinaryHeap, HashMap},
+  collections::{hash_map::Entry, BinaryHeap, HashMap},
   sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -17,16 +17,12 @@ use crate::{Closer, WaterMarkError};
 type Result<T> = std::result::Result<T, WaterMarkError>;
 
 #[derive(Debug)]
-enum MarkIndex {
-  Single(u64),
-  Multiple(MediumVec<u64>),
-}
-
-#[derive(Debug)]
-struct Mark {
-  index: MarkIndex,
-  waiter: Option<Sender<()>>,
-  done: bool,
+struct State {
+  indices: BinaryHeap<Reverse<u64>>,
+  // pending maps index to the number of pending mutations for this index.
+  pending: HashMap<u64, i64>,
+  waiters: HashMap<u64, MediumVec<Sender<()>>>,
+  closer: Option<Receiver<()>>,
 }
 
 #[derive(Debug)]
@@ -34,113 +30,60 @@ struct Inner {
   done_until: CachePadded<AtomicU64>,
   last_index: CachePadded<AtomicU64>,
   name: Cow<'static, str>,
-  mark_tx: Sender<Mark>,
-  mark_rx: Receiver<Mark>,
+  state: Mutex<State>,
 }
 
 impl Inner {
-  fn process(&self, closer: Closer) {
-    scopeguard::defer!(closer.done(););
-
-    let mut indices: BinaryHeap<Reverse<u64>> = BinaryHeap::new();
-    // pending maps raft proposal index to the number of pending mutations for this proposal.
-    let pending: RefCell<HashMap<u64, i64>> = RefCell::new(HashMap::new());
-    let waiters: RefCell<HashMap<u64, MediumVec<Sender<()>>>> = RefCell::new(HashMap::new());
-
-    let mut process_one = |idx: u64, done: bool| {
-      // If not already done, then set. Otherwise, don't undo a done entry.
-      let mut pending = pending.borrow_mut();
-      let mut waiters = waiters.borrow_mut();
-
-      if !pending.contains_key(&idx) {
-        indices.push(Reverse(idx));
+  #[inline]
+  fn process_one(&self, state: &mut State, idx: u64, done: bool) {
+    let delta = if done { -1 } else { 1 };
+    match state.pending.entry(idx) {
+      Entry::Occupied(mut ent) => *ent.get_mut() += delta,
+      Entry::Vacant(ent) => {
+        ent.insert(delta);
+        state.indices.push(Reverse(idx));
       }
+    }
 
-      let mut delta = 1;
-      if done {
-        delta = -1;
-      }
-      pending
-        .entry(idx)
-        .and_modify(|v| *v += delta)
-        .or_insert(delta);
+    // Update mark by going through all indices in order; and checking if they have
+    // been done. Stop at the first index, which isn't done.
+    let done_until = self.done_until.load(Ordering::SeqCst);
+    assert!(
+      done_until <= idx,
+      "name: {}, done_until: {}, idx: {}",
+      self.name,
+      done_until,
+      idx
+    );
 
-      // Update mark by going through all indices in order; and checking if they have
-      // been done. Stop at the first index, which isn't done.
-      let done_until = self.done_until.load(Ordering::SeqCst);
-      assert!(
-        done_until <= idx,
-        "name: {}, done_until: {}, idx: {}",
-        self.name,
-        done_until,
-        idx
-      );
+    let mut until = done_until;
 
-      let mut until = done_until;
-
-      while !indices.is_empty() {
-        let min = indices.peek().unwrap().0;
-        if let Some(done) = pending.get(&min) {
-          if done.gt(&0) {
-            break; // len(indices) will be > 0.
-          }
+    while let Some(&Reverse(min)) = state.indices.peek() {
+      if let Some(&count) = state.pending.get(&min) {
+        if count > 0 {
+          break;
         }
-        // Even if done is called multiple times causing it to become
-        // negative, we should still pop the index.
-        indices.pop();
-        pending.remove(&min);
-        until = min;
       }
+      // Even if done is called multiple times causing it to become
+      // negative, we should still pop the index.
+      state.indices.pop();
+      state.pending.remove(&min);
+      until = min;
+    }
 
-      if until != done_until {
-        assert_eq!(
-          self
-            .done_until
-            .compare_exchange(done_until, until, Ordering::SeqCst, Ordering::Acquire),
-          Ok(done_until)
-        );
-      }
+    if until != done_until {
+      self.done_until.store(until, Ordering::SeqCst);
 
-      if until - done_until <= waiters.len() as u64 {
-        // Close channel and remove from waiters.
-        (done_until + 1..=until).for_each(|idx| {
-          let _ = waiters.remove(&idx);
-        });
-      } else {
-        // Close and drop idx <= util channels.
-        waiters.retain(|idx, _| *idx > until);
-      }
-    };
-
-    let closer = closer.listen();
-    loop {
-      select! {
-        recv(closer) -> _ => return,
-        recv(self.mark_rx) -> mark => match mark {
-          Ok(mark) => {
-            if let Some(wait_tx) = mark.waiter {
-              if let MarkIndex::Single(index) = mark.index {
-                let done_until = self.done_until.load(Ordering::SeqCst);
-                if done_until >= index {
-                  let _ = wait_tx; // Close channel.
-                } else {
-                  waiters.borrow_mut().entry(index).or_default().push(wait_tx);
-                }
-              }
-            } else {
-              match mark.index {
-                MarkIndex::Single(idx) => process_one(idx, mark.done),
-                MarkIndex::Multiple(indices) => indices.into_iter().for_each(|idx| process_one(idx, mark.done)),
-              }
-            }
-          },
-          Err(_) => {
-            // Channel closed.
-            #[cfg(feature = "tracing")]
-            tracing::error!(target: "watermark", err = "watermark has been dropped.");
-            return;
+      if !state.waiters.is_empty() {
+        if until - done_until <= state.waiters.len() as u64 {
+          // Close channel and remove from waiters.
+          for idx in done_until + 1..=until {
+            let _ = state.waiters.remove(&idx);
           }
-        },
+        } else {
+          // Close and drop idx <= until channels.
+          state.waiters.retain(|idx, _| *idx > until);
+        }
       }
     }
   }
@@ -165,17 +108,20 @@ pub struct WaterMark {
 impl WaterMark {
   /// Create a new WaterMark with the given name.
   ///
-  /// **Note**: Before using the watermark, you must call `init` to start the background thread.
+  /// **Note**: Before using the watermark, you must call `init` to initialize the watermark.
   #[inline]
   pub fn new(name: Cow<'static, str>) -> Self {
-    let (mark_tx, mark_rx) = bounded(100);
     Self {
       inner: Arc::new(Inner {
         done_until: CachePadded::new(AtomicU64::new(0)),
         last_index: CachePadded::new(AtomicU64::new(0)),
         name,
-        mark_tx,
-        mark_rx,
+        state: Mutex::new(State {
+          indices: BinaryHeap::new(),
+          pending: HashMap::new(),
+          waiters: HashMap::new(),
+          closer: None,
+        }),
       }),
       initialized: false,
     }
@@ -195,10 +141,8 @@ impl WaterMark {
     }
 
     self.initialized = true;
-    let inner = self.inner.clone();
-    std::thread::spawn(move || {
-      inner.process(closer);
-    });
+    self.inner.state.lock().closer = Some(closer.listen());
+    closer.done();
   }
 
   /// Sets the last index to the given value.
@@ -206,15 +150,8 @@ impl WaterMark {
   pub fn begin(&self, index: u64) -> Result<()> {
     self.check().map(|_| {
       self.inner.last_index.store(index, Ordering::SeqCst);
-      self
-        .inner
-        .mark_tx
-        .send(Mark {
-          index: MarkIndex::Single(index),
-          waiter: None,
-          done: false,
-        })
-        .unwrap()
+      let mut state = self.inner.state.lock();
+      self.inner.process_one(&mut state, index, false);
     })
   }
 
@@ -228,15 +165,10 @@ impl WaterMark {
     self.check().map(|_| {
       let last_index = *indices.last().unwrap();
       self.inner.last_index.store(last_index, Ordering::SeqCst);
-      self
-        .inner
-        .mark_tx
-        .send(Mark {
-          index: MarkIndex::Multiple(indices),
-          waiter: None,
-          done: false,
-        })
-        .unwrap()
+      let mut state = self.inner.state.lock();
+      for idx in indices {
+        self.inner.process_one(&mut state, idx, false);
+      }
     })
   }
 
@@ -244,15 +176,8 @@ impl WaterMark {
   #[inline]
   pub fn done(&self, index: u64) -> Result<()> {
     self.check().map(|_| {
-      self
-        .inner
-        .mark_tx
-        .send(Mark {
-          index: MarkIndex::Single(index),
-          waiter: None,
-          done: true,
-        })
-        .unwrap() // unwrap is safe because self also holds a receiver
+      let mut state = self.inner.state.lock();
+      self.inner.process_one(&mut state, index, true);
     })
   }
 
@@ -264,15 +189,10 @@ impl WaterMark {
     }
 
     self.check().map(|_| {
-      self
-        .inner
-        .mark_tx
-        .send(Mark {
-          index: MarkIndex::Multiple(indices),
-          waiter: None,
-          done: true,
-        })
-        .unwrap() // unwrap is safe because self also holds a receiver
+      let mut state = self.inner.state.lock();
+      for idx in indices {
+        self.inner.process_one(&mut state, idx, true);
+      }
     })
   }
 
@@ -289,9 +209,13 @@ impl WaterMark {
   /// less than or equal to it are done.
   #[inline]
   pub fn set_done_util(&self, val: u64) -> Result<()> {
-    self
-      .check()
-      .map(|_| self.inner.done_until.store(val, Ordering::SeqCst))
+    self.check().map(|_| {
+      let mut state = self.inner.state.lock();
+      self.inner.done_until.store(val, Ordering::SeqCst);
+      if !state.waiters.is_empty() {
+        state.waiters.retain(|idx, _| *idx > val);
+      }
+    })
   }
 
   /// Returns the last index for which `begin` has been called.
@@ -305,24 +229,30 @@ impl WaterMark {
   /// Waits until the given index is marked as done.
   #[inline]
   pub fn wait_for_mark(&self, index: u64) -> Result<()> {
-    self.check().map(|_| {
+    self.check()?;
+    if self.inner.done_until.load(Ordering::SeqCst) >= index {
+      return Ok(());
+    }
+
+    let (wait_rx, closer_rx) = {
+      let mut state = self.inner.state.lock();
       if self.inner.done_until.load(Ordering::SeqCst) >= index {
-        return;
+        return Ok(());
       }
-
       let (wait_tx, wait_rx) = bounded(1);
-      self
-        .inner
-        .mark_tx
-        .send(Mark {
-          index: MarkIndex::Single(index),
-          waiter: Some(wait_tx),
-          done: false,
-        })
-        .unwrap(); // unwrap is safe because self also holds a receiver
+      state.waiters.entry(index).or_default().push(wait_tx);
+      (wait_rx, state.closer.clone())
+    };
 
+    if let Some(closer_rx) = closer_rx {
+      select! {
+        recv(wait_rx) -> _ => {},
+        recv(closer_rx) -> _ => {},
+      }
+    } else {
       let _ = wait_rx.recv();
-    })
+    }
+    Ok(())
   }
 
   #[inline]
@@ -454,5 +384,135 @@ mod tests {
     for _ in 0..10 {
       rx.recv_timeout(Duration::from_millis(1000)).unwrap();
     }
+  }
+
+  #[test]
+  fn test_wait_for_mark_unblocks_on_done() {
+    use core::time::Duration;
+    use std::sync::mpsc;
+
+    let closer = Closer::new(1);
+    let mut wm = WaterMark::new("wait-done".into());
+    wm.init(closer.clone());
+    wm.begin(1).unwrap();
+
+    let inner = wm.inner.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+      let waiter_wm = WaterMark {
+        inner,
+        initialized: true,
+      };
+      started_tx.send(()).unwrap();
+      waiter_wm.wait_for_mark(1).unwrap();
+      done_tx.send(()).unwrap();
+    });
+
+    started_rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(done_rx.try_recv().is_err());
+
+    wm.done(1).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(wm.done_until().unwrap(), 1);
+
+    handle.join().unwrap();
+    closer.signal_and_wait();
+  }
+
+  #[test]
+  fn test_wait_for_mark_unblocks_on_closer_signal() {
+    use core::time::Duration;
+    use std::sync::mpsc;
+
+    let closer = Closer::new(1);
+    let mut wm = WaterMark::new("wait-close".into());
+    wm.init(closer.clone());
+    wm.begin(1).unwrap();
+
+    let inner = wm.inner.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+      let waiter_wm = WaterMark {
+        inner,
+        initialized: true,
+      };
+      started_tx.send(()).unwrap();
+      waiter_wm.wait_for_mark(1).unwrap();
+      done_tx.send(()).unwrap();
+    });
+
+    started_rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(done_rx.try_recv().is_err());
+
+    closer.signal();
+    done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    handle.join().unwrap();
+    closer.wait();
+  }
+
+  #[test]
+  fn test_set_done_util_wakes_waiters() {
+    use core::time::Duration;
+    use std::sync::mpsc;
+
+    let closer = Closer::new(1);
+    let mut wm = WaterMark::new("set-done-util".into());
+    wm.init(closer.clone());
+    wm.begin(5).unwrap();
+
+    let inner = wm.inner.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+      let waiter_wm = WaterMark {
+        inner,
+        initialized: true,
+      };
+      started_tx.send(()).unwrap();
+      waiter_wm.wait_for_mark(5).unwrap();
+      done_tx.send(()).unwrap();
+    });
+
+    started_rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(done_rx.try_recv().is_err());
+
+    wm.set_done_util(5).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(wm.done_until().unwrap(), 5);
+
+    handle.join().unwrap();
+    closer.signal_and_wait();
+  }
+
+  #[test]
+  fn test_out_of_order_and_duplicate_done() {
+    init_and_close(|watermark| {
+      watermark
+        .begin_many([1, 2, 3, 4].into_iter().collect())
+        .unwrap();
+      watermark.done(2).unwrap();
+      watermark.done(2).unwrap();
+      watermark.done(4).unwrap();
+      watermark.done(3).unwrap();
+      assert_eq!(watermark.done_until().unwrap(), 0);
+
+      watermark.done(1).unwrap();
+      assert_eq!(watermark.done_until().unwrap(), 4);
+    });
+  }
+
+  #[test]
+  fn test_uninitialized_returns_err() {
+    let wm = WaterMark::new("uninit".into());
+    assert!(wm.begin(1).is_err());
+    assert!(wm.done(1).is_err());
+    assert!(wm.done_until().is_err());
+    assert!(wm.wait_for_mark(1).is_err());
+    assert!(wm.set_done_util(1).is_err());
   }
 }
